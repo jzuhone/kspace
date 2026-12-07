@@ -14,3 +14,6 @@ docs/examples/.jupytext-sync-ipynb
 # Sphinx docs build artifacts
 docs/_build/
 docs/api/generated/
+
+# Editors and IDEs
+.idea/
