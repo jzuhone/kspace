@@ -50,4 +50,5 @@
    filters.KSpaceFilter
    GaussianFilter
    TopHatFilter
+   guided_filter.guided_filter
 ```

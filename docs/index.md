@@ -24,6 +24,10 @@ Core features:
   {class}`~kspace.TopHatFilter`) to split a field into a filtered ("bulk")
   and residual ("turbulent") component, following
   [Perrone et al. 2026](https://arxiv.org/abs/2601.06250).
+- Edge-aware ("guided") filtering
+  (the `guide` argument of {meth}`~kspace.FourierAnalysis.decompose_filtered`), which keeps
+  sharp jumps such as the velocity shear across cold fronts in the bulk
+  component instead of leaking them into the turbulent residual.
 
 ```{toctree}
 :maxdepth: 2

@@ -203,6 +203,83 @@ Two kernel shapes are provided, matching Perrone et al. 2026's Eqs. 4-5 and
   Bessel function $j_1$) and generalizes it to 1D ($\mathrm{sinc}$) and 2D
   ($J_1$) fields.
 
+(guided-filtering)=
+## Edge-aware (guided) filtering
+
+Fixed-scale filtering is linear, so it averages across any discontinuity in
+the field. For the velocity field of a sloshing galaxy cluster this is a
+problem: the shear across a cold front is part of the large-scale sloshing
+flow, but a Gaussian or top-hat filter smears it out, and the residual then
+contains a spurious dipole-like feature tracing every front.
+
+Passing a `guide` field and `sigma_guide` to
+{meth}`~kspace.FourierAnalysis.apply_filter` or
+{meth}`~kspace.FourierAnalysis.decompose_filtered` turns them into a joint
+(cross) bilateral filter: cells are only averaged together if they have
+similar values of a *guide* field $g$,
+
+$$
+\langle f \rangle_{\ell,g}(\mathbf{x}) =
+\frac{\sum_\mathbf{y} W_\ell(\mathbf{x}-\mathbf{y})\,
+      G\big(g(\mathbf{x})-g(\mathbf{y})\big)\, w(\mathbf{y})\, f(\mathbf{y})}
+     {\sum_\mathbf{y} W_\ell(\mathbf{x}-\mathbf{y})\,
+      G\big(g(\mathbf{x})-g(\mathbf{y})\big)\, w(\mathbf{y})}
+$$
+
+where $W_\ell$ is any of the fixed-scale kernels above, $G$ is a Gaussian of
+width `sigma_guide`, and $w$ are optional extra weights (e.g. the density,
+for mass-weighted filtering). Cold fronts are contact discontinuities, across
+which the entropy jumps while the pressure is continuous, so the natural
+guide is $g = \ln K$ with $K = T\rho^{-2/3}$: cells on opposite sides of a
+front get negligible mutual weight, and the velocity jump stays in the
+filtered component. As `sigma_guide` $\to \infty$ the filter reduces to
+the plain (unguided) fixed-scale filter.
+
+The sum is computed with the piecewise-linear bilateral approximation
+(Durand & Dorsey 2002): the guide is sampled at levels spaced by
+`level_spacing * sigma_guide`, each level is an ordinary FFT convolution with
+$W_\ell$, and the result is interpolated linearly in $g(\mathbf{x})$. The
+cost is one FFT filter per level and component, and the error relative to
+the exact sum scales as `level_spacing**2` (the default of 0.5 is accurate
+to well under 1% of a jump). Because the guided filter is nonlinear it is
+evaluated in real space, but like the plain filter it accepts real- or
+Fourier-space input and honors `return_fft`. Simulation sub-volumes are
+usually not periodic: pass `periodic=False` to zero-pad the data so the
+kernel is truncated and renormalized at the box edges rather than wrapping
+around. `periodic=False` and mass-weighting (`weights`) also work without a
+guide, giving an ordinary linear filter on non-periodic or weighted data.
+
+**Smoothing the guide.** Unlike a linear filter, whose residual
+$(1 - \hat{W}_\ell)\hat{f}$ can never have more power than $\hat{f}$ at any
+$k$, the guided filter's output changes wherever the guide does. If the guide
+jumps more sharply than the data — in simulations the entropy jump at a cold
+front is often resolved over fewer cells than the velocity shear — the
+filtered field is sharper than the data, and the residual gains spurious
+power near the grid scale, possibly exceeding that of the unfiltered field.
+`guide_smoothing` smooths the guide with a Gaussian of the given width (in
+the units of the grid) before filtering; setting it to about the width of the
+jumps in the data (typically 1–2 cells) removes the artifact. Comparing the
+residual's power spectrum with that of the unfiltered field is a quick check.
+
+**Choosing `sigma_guide`.** It must be well below the jump in $\ln K$ across
+the fronts you want to preserve (look at a profile across one), but above the
+scatter in $\ln K$ within a sloshing layer. Too small, and the filter averages
+over few cells — the smooth background entropy gradient also suppresses
+averaging in the radial direction — so some turbulence stays in the bulk
+component. Too large, and it averages across fronts again. Run a few values
+and look for a plateau in the residual near the fronts;
+{meth}`~kspace.FourierAnalysis.discontinuity_mask` with `kind="contact"`
+flags front cells (large $|\nabla \ln K|$ with a much smaller
+$|\nabla \ln P|$, which excludes shocks) for this check, and for excluding
+the fronts themselves from turbulence statistics. With `kind="shock"` it
+instead flags shocks: a large $|\nabla \ln P|$ with a smaller
+$|\nabla \ln K|$ (the density always increases across a shock), in
+compressing gas ($\nabla \cdot \mathbf{v} < 0$, which rules out steep but
+smooth pressure gradients such as in a cluster core). With `kind="both"` it
+flags either. The velocity field is a required argument. Mixing layers at fronts (e.g. Kelvin–Helmholtz rolls)
+have intermediate entropy and are partly treated as their own layer, so
+turbulence measured right at a front is best regarded as a lower bound.
+
 ## Vector potentials and curl inversion
 
 Given a divergence-free vector field $\mathbf{B}$,

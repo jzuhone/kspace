@@ -127,5 +127,29 @@ See {doc}`conventions` for the fixed-scale filtering framework this
 implements and the choice of kernel ({class}`~kspace.GaussianFilter` vs.
 {class}`~kspace.TopHatFilter`).
 
+## Edge-aware filtering across discontinuities
+
+A linear filter smears sharp jumps (e.g. the velocity shear across a cold
+front) into the bulk component, leaving a spurious feature in the residual.
+The guided filter only averages cells with similar values of a guide field,
+such as the log of the gas entropy, so such jumps stay in the bulk component:
+
+```python
+import numpy as np
+
+log_entropy = np.log(temperature * density ** (-2.0 / 3.0))
+bulk, turbulent = fa.decompose_filtered(
+    velocity,           # shape (3, nx, ny, nz)
+    filt,
+    guide=log_entropy,
+    sigma_guide=0.1,    # width of the range kernel, in units of the guide
+    weights=density,    # optional: mass-weighted filtering
+    periodic=False,     # truncate the kernel at the box edges
+    guide_smoothing=1.5 * fa.delta[0],  # match the guide's jumps to the data's
+)
+```
+
+See {ref}`guided-filtering` for how it works and how to choose `sigma_guide`.
+
 See {doc}`conventions` for the Fourier conventions this package uses, and
 {doc}`tutorials/index` for complete, runnable examples.

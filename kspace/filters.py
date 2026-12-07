@@ -39,6 +39,15 @@ class KSpaceFilter:
     def __call__(self, k):
         raise NotImplementedError
 
+    @property
+    def support(self):
+        """
+        float : The radius beyond which the real-space kernel is negligible,
+        in the same units as `length`. Used to choose the zero-padding for
+        non-periodic guided filtering. Default is 4 * length.
+        """
+        return 4.0 * self.length
+
 
 class GaussianFilter(KSpaceFilter):
     r"""
@@ -85,3 +94,12 @@ class TopHatFilter(KSpaceFilter):
         with np.errstate(divide="ignore", invalid="ignore"):
             w = gamma(nu + 1.0) * (2.0 / x) ** nu * jv(nu, x)
         return np.where(x == 0.0, 1.0, w)
+
+    @property
+    def support(self):
+        """
+        float : Twice the top-hat radius. Applied by multiplication in Fourier
+        space on a finite grid, the top hat has Gibbs ringing that extends
+        somewhat beyond `length`, so the padding includes a margin for it.
+        """
+        return 2.0 * self.length

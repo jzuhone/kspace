@@ -474,42 +474,161 @@ class FourierAnalysis:
         else:
             return self.ifftn(a_hat)
 
-    def apply_filter(self, data, filt, return_fft=False):
-        """
-        Apply a fixed-scale filter to a field by multiplication in
-        Fourier space: filtered_hat(k) = W_hat(k) * data_hat(k)
-        (Perrone et al. 2026, Eq. 46). This is the "bulk" or "filtered"
-        component of the field at the filter's scale; see
-        `decompose_filtered` to also get the residual ("turbulent")
-        component.
-
-        Parameters
-        ----------
-        data : ndarray or FFTArray
-            The field to filter, either real-space or already
-            Fourier-transformed, of shape `ddims` or (ndim, \\*ddims).
-        filt : KSpaceFilter
-            The filter kernel to apply.
-        return_fft : boolean, optional
-            If True, return the filtered field in Fourier space.
-            Default is False.
-        """
+    def _check_filter(self, filt):
         if filt.ndim != self.ndim:
             raise ValueError(
                 f"Filter is {filt.ndim}-dimensional but this FourierAnalysis "
                 f"instance is {self.ndim}-dimensional!"
             )
-        if not isinstance(data, FFTArray):
-            data = self.fftn(data)
-        else:
-            self._check_data(data)
-        filtered = FFTArray(data * filt(self.kmag), delta=self.delta)
-        if return_fft:
-            return filtered
-        else:
-            return self.ifftn(filtered)
 
-    def decompose_filtered(self, data, filt, return_fft=False):
+    def apply_filter(
+        self,
+        data,
+        filt,
+        return_fft=False,
+        *,
+        guide=None,
+        sigma_guide=None,
+        weights=None,
+        periodic=True,
+        level_spacing=0.5,
+        pad=None,
+        workers=None,
+        dtype=np.float64,
+        guide_smoothing=None,
+    ):
+        r"""
+        Apply a fixed-scale filter to a field. By default this is a
+        multiplication in Fourier space,
+        filtered_hat(k) = W_hat(k) * data_hat(k)
+        (Perrone et al. 2026, Eq. 46), giving the "bulk" or "filtered"
+        component of the field at the filter's scale; see
+        `decompose_filtered` to also get the residual ("turbulent")
+        component.
+
+        Optionally, the filter can be made edge-aware ("guided", a joint
+        bilateral filter): cells only average together if they have
+        similar values of a guide field g,
+
+        .. math::
+            \langle f \rangle_{\ell,g}(\mathbf{x}) =
+            \frac{\sum_\mathbf{y} W_\ell(\mathbf{x}-\mathbf{y})\,
+                  G(g(\mathbf{x})-g(\mathbf{y}))\, w(\mathbf{y})\,
+                  f(\mathbf{y})}
+                 {\sum_\mathbf{y} W_\ell(\mathbf{x}-\mathbf{y})\,
+                  G(g(\mathbf{x})-g(\mathbf{y}))\, w(\mathbf{y})}
+
+        with G a Gaussian of width `sigma_guide` and w optional `weights`.
+        With g = ln(entropy), the velocity jump across a cold front (a
+        contact discontinuity) stays in the filtered ("bulk"/sloshing)
+        component instead of leaking into the residual. See
+        :mod:`kspace.guided_filter` for the algorithm.
+
+        If a `guide` or `weights` is given, or `periodic` is False, the
+        filter is evaluated in real space as a normalized convolution
+        (nonlinear when a guide is used); otherwise it is the plain
+        Fourier-space product. Either way, `data` may be given in real or
+        Fourier space, and `return_fft` sets the space of the output.
+
+        Parameters
+        ----------
+        data : ndarray or FFTArray
+            The field to filter, either real-space or already
+            Fourier-transformed, of shape `ddims` or (ndim, \*ddims).
+        filt : KSpaceFilter
+            The filter kernel to apply, e.g. ``GaussianFilter(ell, ndim)``.
+        return_fft : boolean, optional
+            If True, return the filtered field in Fourier space.
+            Default is False.
+        guide : ndarray, optional
+            The guide field g, of shape `ddims`, e.g. the log of the gas
+            entropy ``np.log(T * rho**(-2/3))``. Requires `sigma_guide`.
+            Default: no guide.
+        sigma_guide : float, optional
+            Width of the Gaussian range kernel in units of `guide`. Choose
+            it well below the jump in g across the discontinuities to be
+            preserved, but above the scatter of g within a layer. As
+            `sigma_guide` -> infinity the guide has no effect.
+        weights : ndarray, optional
+            Extra non-negative weights of shape `ddims`, e.g. the density for
+            mass-weighted (Favre) filtering. Default: uniform.
+        periodic : boolean, optional
+            If True (default), the kernel wraps around the box. If False,
+            the data are zero-padded so that the kernel is truncated and
+            renormalized at the box edges, which is appropriate for a
+            non-periodic sub-volume of a simulation.
+        level_spacing : float, optional
+            Spacing of guide levels in units of `sigma_guide`; the error
+            scales as its square. Default is 0.5 (0.25 is essentially exact).
+            Only used with a guide.
+        pad : int or sequence of ints, optional
+            Padding cells per axis when `periodic` is False. Default: enough
+            for the kernel's support (``filt.support``).
+        workers : int, optional
+            Number of threads used by scipy.fft.
+        dtype : numpy dtype, optional
+            Working precision of the real-space filter; ``np.float32``
+            halves memory. Default float64. Not used by the plain
+            Fourier-space filter.
+        guide_smoothing : float, optional
+            Gaussian width, in the units of the grid, with which to smooth
+            the guide before filtering. If the guide jumps more sharply than
+            the data (e.g. entropy vs. velocity across a simulated cold
+            front), the filtered field is sharper than the data and the
+            residual gains spurious grid-scale power; smoothing the guide by
+            about the width of the jumps in the data (typically 1-2 cells)
+            avoids this. Default: no smoothing.
+
+        Returns
+        -------
+        ndarray or FFTArray
+            The filtered field, same shape as `data`.
+        """
+        self._check_filter(filt)
+        if (guide is None) != (sigma_guide is None):
+            raise ValueError("guide and sigma_guide must be given together!")
+
+        if guide is None and weights is None and periodic:
+            if not isinstance(data, FFTArray):
+                data = self.fftn(data, workers=workers)
+            else:
+                self._check_data(data)
+            filtered = FFTArray(data * filt(self.kmag), delta=self.delta)
+            if return_fft:
+                return filtered
+            else:
+                return self.ifftn(filtered, workers=workers)
+
+        from kspace.guided_filter import guided_filter
+
+        if isinstance(data, FFTArray):
+            data = self.ifftn(data, workers=workers)
+        data = np.asarray(data)
+        self._check_data(data)
+        if guide is not None:
+            self._check_data(np.asarray(guide))
+        if weights is not None:
+            self._check_data(np.asarray(weights))
+        filtered = guided_filter(
+            data,
+            guide,
+            filt,
+            sigma_guide,
+            self.delta,
+            weights=weights,
+            level_spacing=level_spacing,
+            periodic=periodic,
+            pad=pad,
+            workers=workers,
+            dtype=dtype,
+            guide_smoothing=guide_smoothing,
+        )
+        if return_fft:
+            return self.fftn(filtered, workers=workers)
+        else:
+            return filtered
+
+    def decompose_filtered(self, data, filt, return_fft=False, **kwargs):
         """
         Decompose a field into a filtered ("bulk") component and a
         residual ("turbulent", fluctuating) component at a fixed filter
@@ -526,6 +645,10 @@ class FourierAnalysis:
         return_fft : boolean, optional
             If True, return both components in Fourier space.
             Default is False.
+        **kwargs
+            Passed to `apply_filter` (`guide`, `sigma_guide`, `weights`,
+            `periodic`, `level_spacing`, `pad`, `workers`, `dtype`,
+            `guide_smoothing`), e.g. for edge-aware filtering.
 
         Returns
         -------
@@ -534,22 +657,110 @@ class FourierAnalysis:
         residual : ndarray or FFTArray
             The residual ("turbulent") component f - <f>_ell.
         """
-        if filt.ndim != self.ndim:
-            raise ValueError(
-                f"Filter is {filt.ndim}-dimensional but this FourierAnalysis "
-                f"instance is {self.ndim}-dimensional!"
-            )
-        if not isinstance(data, FFTArray):
-            data = self.fftn(data)
-        else:
-            self._check_data(data)
-        w = filt(self.kmag)
-        filtered = FFTArray(data * w, delta=self.delta)
-        residual = FFTArray(data * (1.0 - w), delta=self.delta)
+        # Bring data into the output space first, so the residual is a
+        # simple difference there
+        workers = kwargs.get("workers")
+        if return_fft and not isinstance(data, FFTArray):
+            data = self.fftn(data, workers=workers)
+        elif not return_fft and isinstance(data, FFTArray):
+            data = self.ifftn(data, workers=workers)
+        filtered = self.apply_filter(data, filt, return_fft=return_fft, **kwargs)
+        residual = np.asarray(data) - np.asarray(filtered)
         if return_fft:
-            return filtered, residual
-        else:
-            return self.ifftn(filtered), self.ifftn(residual)
+            residual = FFTArray(residual, delta=self.delta)
+        return filtered, residual
+
+    def discontinuity_mask(
+        self,
+        log_entropy,
+        log_pressure,
+        velocity,
+        kind="contact",
+        min_jump=0.1,
+        pressure_ratio=0.5,
+        periodic=False,
+    ):
+        r"""
+        Flag cells at contact discontinuities (e.g. cold fronts), shocks, or
+        both, from the per-cell changes in ln(entropy) and ln(pressure),
+        :math:`\Delta_K = |\nabla \ln K|\,\Delta x` and
+        :math:`\Delta_P = |\nabla \ln P|\,\Delta x`:
+
+        - Contact discontinuities: the entropy jumps while the pressure is
+          continuous, so :math:`\Delta_K > ` `min_jump` and
+          :math:`\Delta_P <` `pressure_ratio` :math:`\times\,\Delta_K`.
+        - Shocks: the pressure jumps, and since
+          :math:`\Delta \ln K = \Delta \ln P - \gamma\,\Delta \ln \rho` with
+          the density always increasing across a shock, the entropy jump
+          is always smaller than the pressure jump, so
+          :math:`\Delta_P > ` `min_jump` and :math:`\Delta_K < \Delta_P`.
+          The gas is also compressed as it passes through a shock, so in
+          addition :math:`\nabla \cdot \mathbf{v} < 0`. This rejects steep
+          but smooth pressure gradients, such as in a cluster core.
+
+        Cells with :math:`\text{pressure\_ratio}\,\Delta_K \le \Delta_P \le
+        \Delta_K` match neither and are never flagged. Useful for checking
+        that `sigma_guide` separates the fronts of interest in
+        `apply_filter`, and for excluding front or shock cells from
+        turbulence statistics.
+
+        Parameters
+        ----------
+        log_entropy : ndarray
+            ln(entropy), of shape `ddims`.
+        log_pressure : ndarray
+            ln(pressure), of shape `ddims`.
+        velocity : ndarray
+            The velocity field, of shape (ndim, \*ddims), in any units.
+            Used for the compression criterion for shocks.
+        kind : str, optional
+            Which discontinuities to flag: "contact" (cold fronts),
+            "shock", or "both". Default is "contact".
+        min_jump : float, optional
+            Minimum change per cell of ln(entropy) (for contacts) or
+            ln(pressure) (for shocks). Set it above the smooth background
+            gradients at your resolution; note that in a cluster ln(P)
+            usually falls off more steeply than ln(K). Default is 0.1.
+        pressure_ratio : float, optional
+            For contacts, require ``|grad ln P| < pressure_ratio *
+            |grad ln K|``. Default 0.5.
+        periodic : boolean, optional
+            Use periodic differences. Default is False.
+
+        Returns
+        -------
+        ndarray of bool
+            True at flagged cells.
+        """
+        velocity = np.asarray(velocity, dtype=float)
+        if velocity.shape != self.shape:
+            raise ValueError(
+                "The velocity must be a vector field of shape (ndim, *ddims)!"
+            )
+        if kind not in ("contact", "shock", "both"):
+            raise ValueError(
+                f"Invalid kind {kind!r}! Must be 'contact', 'shock', or 'both'."
+            )
+
+        def grad_per_cell(f):
+            f = np.asarray(f, dtype=float)
+            self._check_data(f)
+            return np.sqrt(
+                sum(
+                    (self._spatial_gradient(f, d, ax, periodic) * d) ** 2
+                    for ax, d in enumerate(self.delta)
+                )
+            )
+
+        gk = grad_per_cell(log_entropy)
+        gp = grad_per_cell(log_pressure)
+        mask = np.zeros(gk.shape, dtype=bool)
+        if kind in ("contact", "both"):
+            mask |= (gk > min_jump) & (gp < pressure_ratio * gk)
+        if kind in ("shock", "both"):
+            div_v = self.divergence_of_field(velocity, periodic=periodic)
+            mask |= (gp > min_jump) & (gk < gp) & (div_v < 0.0)
+        return mask
 
     def window_data(self, data, filter_function="tukey", **kwargs):
         """
